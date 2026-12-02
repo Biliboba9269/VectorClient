@@ -1,0 +1,10 @@
+/build/
+/vclient
+*.o
+*.d
+*.exe
+*.bin
+*.conf
+*.log
+/results.txt
+/input.txt
