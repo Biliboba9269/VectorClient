@@ -1,3 +1,6 @@
+/// @file
+/// @brief Последовательность операций клиента и обработка ошибок.
+
 #include "UserInterface.h"
 
 int UserInterface::run(int argc, char** argv) {

@@ -1,18 +1,29 @@
+/// @file
+/// @brief Кодирование полей int32_t для протокола и файлов.
+
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <limits>
 
+/// @brief Преобразования четырёхбайтовых полей little-endian.
 namespace wire {
+/// Четыре байта одного поля int32_t.
 using Bytes = std::array<unsigned char, 4>;
 
+/// @brief Представляет поле в порядке little-endian.
+/// @param value Знаковое 32-битное значение.
+/// @return Младший байт первым.
 inline Bytes encode(std::int32_t value) {
     const auto bits = static_cast<std::uint32_t>(value);
     return {static_cast<unsigned char>(bits), static_cast<unsigned char>(bits >> 8),
             static_cast<unsigned char>(bits >> 16), static_cast<unsigned char>(bits >> 24)};
 }
 
+/// @brief Восстанавливает знаковое значение из little-endian.
+/// @param bytes Четыре байта, начиная с младшего.
+/// @return Исходное значение int32_t.
 inline std::int32_t decode(const Bytes& bytes) {
     const std::uint32_t bits = static_cast<std::uint32_t>(bytes[0])
                              | static_cast<std::uint32_t>(bytes[1]) << 8

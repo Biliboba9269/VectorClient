@@ -1,3 +1,6 @@
+/// @file
+/// @brief Запись текстовых результатов и проверка завершения записи.
+
 #include "DataWriter.h"
 
 #include "ProgramError.h"

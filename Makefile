@@ -9,7 +9,7 @@ SOURCES := $(wildcard src/*.cpp)
 OBJECTS := $(SOURCES:src/%.cpp=$(BUILD)/%.o)
 MODULES := $(filter-out $(BUILD)/main.o,$(OBJECTS))
 
-.PHONY: all test clean
+.PHONY: all test docs clean
 all: vclient
 
 vclient: $(OBJECTS)
@@ -17,6 +17,11 @@ vclient: $(OBJECTS)
 
 test: $(BUILD)/unit_tests
 	./$(BUILD)/unit_tests
+
+docs:
+	mkdir -p build/doxygen
+	doxygen Doxyfile
+	$(MAKE) -C build/doxygen/latex
 
 $(BUILD)/unit_tests: $(BUILD)/unit_tests.o $(MODULES)
 	$(CXX) $(LDFLAGS) $^ -lUnitTest++ $(LDLIBS) -o $@

@@ -1,3 +1,6 @@
+/// @file
+/// @brief Чтение учётных данных, генерация соли и вычисление SHA-1.
+
 #include "Authenticator.h"
 
 #include "ProgramError.h"
@@ -8,8 +11,14 @@
 #include <array>
 #include <fstream>
 
+/// @brief Внутреннее преобразование результата OpenSSL.
 namespace {
+/// @brief Кодирует байты двумя цифрами каждый.
+/// @param bytes Исходный буфер.
+/// @param size Число байтов.
+/// @return Строка верхнего регистра.
 std::string toHex(const unsigned char* bytes, std::size_t size) {
+    /// Таблица шестнадцатеричных цифр.
     constexpr char digits[] = "0123456789ABCDEF";
     std::string hex;
     hex.reserve(size * 2);

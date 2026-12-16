@@ -1,0 +1,11 @@
+\ProvidesPackage{doxygen-fonts}
+\AtBeginDocument{%
+  \setmainfont{DejaVu Serif}%
+  \setsansfont{DejaVu Sans}%
+  \setmonofont{DejaVu Sans Mono}%
+  \babelfont[russian]{rm}{DejaVu Serif}%
+  \babelfont[russian]{sf}{DejaVu Sans}%
+  \babelfont[russian]{tt}{DejaVu Sans Mono}%
+  \setlength{\headheight}{16pt}%
+  \let\clearemptydoublepage\clearpage
+}

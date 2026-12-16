@@ -1,3 +1,6 @@
+/// @file
+/// @brief Проверка и декодирование входного двоичного файла.
+
 #include "DataReader.h"
 
 #include "ProgramError.h"
@@ -16,6 +19,7 @@ Vectors DataReader::readVectors(const std::string& path) {
     if (remaining < 0 || !input.seekg(0)) {
         throw ProgramError("input", operation, "cannot determine file size: " + path);
     }
+    /// Читает четырёхбайтовое поле и уменьшает число оставшихся байтов.
     const auto readNumber = [&](const std::string& field) {
         wire::Bytes bytes{};
         if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {

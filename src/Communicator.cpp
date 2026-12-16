@@ -1,3 +1,6 @@
+/// @file
+/// @brief Соединение, аутентификация и двоичный обмен по TCP.
+
 #include "Communicator.h"
 
 #include "ProgramError.h"
@@ -12,7 +15,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/// @brief Внутренние средства сетевой диагностики.
 namespace {
+/// @brief Получает текст системной ошибки.
+/// @param error Сохранённое errno.
+/// @return Диагностическое сообщение.
 std::string systemMessage(int error) {
     return std::error_code(error, std::generic_category()).message();
 }
@@ -39,6 +46,7 @@ void Communicator::connect(const std::string& address, std::uint16_t port) {
         const std::string detail = status == EAI_SYSTEM ? systemMessage(error) : gai_strerror(status);
         throw ProgramError("network", operation, endpoint + ": " + detail);
     }
+    /// Владелец списка адресов с освобождением через freeaddrinfo.
     const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> candidates(list, freeaddrinfo);
 
     disconnect();
@@ -141,6 +149,7 @@ std::int32_t Communicator::exchangeVector(const Vector& vector) {
         throw ProgramError("protocol", "Communicator::exchangeVector", "invalid S=" + std::to_string(vector.size()));
     }
     const auto size = wire::encode(static_cast<std::int32_t>(vector.size()));
+    /// Последовательность кодов элементов, передаваемая одним логическим блоком.
     std::vector<wire::Bytes> payload;
     payload.reserve(vector.size());
     for (const auto item : vector) {

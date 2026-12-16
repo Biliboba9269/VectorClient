@@ -1,3 +1,6 @@
+/// @file
+/// @brief Разбор параметров запуска и выдача диагностики.
+
 #include "UserInterface.h"
 
 #include <array>
@@ -6,9 +9,14 @@
 #include <iostream>
 #include <string_view>
 
+/// @brief Внутренние элементы разбора аргументов.
 namespace {
+/// Поддерживаемые ключи, которым требуется значение.
 constexpr std::array<std::string_view, 5> options = {"-a", "-p", "-i", "-o", "-c"};
 
+/// @brief Заменяет начальное ~/ домашним каталогом.
+/// @param[in,out] path Путь к файлу учётных данных.
+/// @throws ProgramError Переменная HOME не задана.
 void expandHome(std::string& path) {
     if (path.compare(0, 2, "~/") != 0) {
         return;
@@ -36,6 +44,7 @@ Params UserInterface::parseArgs(int argc, char** argv) {
     std::array<std::string*, 5> values = {
         &params.address, nullptr, &params.inputPath, &params.outputPath, &params.credentialsPath
     };
+    /// Признаки уже обработанных ключей для отслеживания повторов.
     std::array<bool, options.size()> seen{};
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
