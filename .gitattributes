@@ -1,0 +1,2 @@
+tests/acceptance.sh text eol=lf
+tests/acceptance.py text eol=lf

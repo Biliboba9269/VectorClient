@@ -3,6 +3,8 @@
 
 import argparse
 from contextlib import contextmanager, ExitStack
+from datetime import datetime
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -22,6 +25,7 @@ import zipfile
 
 
 PORT = 33333
+CASE_COUNT = 18
 LOGIN = "vc_accept"
 HOST = "127.0.0.1"
 MAX32 = 2 ** 31 - 1
@@ -122,15 +126,21 @@ def protocol_server(password, vectors, mode):
 
 
 @contextmanager
-def official_server(path, work, artifacts):
+def official_server(path, work, artifacts, redact):
     if path is None:
         yield None
         return
+    # The provided server can leave port 33333 in TIME_WAIT after a run.
+    deadline = time.monotonic() + 65
     with socket.socket() as probe:
-        try:
-            probe.bind((HOST, PORT))
-        except OSError as error:
-            raise RuntimeError(f"Перед запуском учебного сервера порт {PORT} должен быть свободен") from error
+        while True:
+            try:
+                probe.bind((HOST, PORT))
+                break
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise RuntimeError(f"Не удалось освободить порт {PORT} для учебного сервера") from error
+                time.sleep(1)
     server_dir = work / "official"
     server_dir.mkdir()
     executable = server_dir / "server_static"
@@ -154,32 +164,51 @@ def official_server(path, work, artifacts):
                     proc.wait()
             output.seek(0)
             raw_log = output.read().decode("utf-8", errors="replace")
-            (artifacts / "server_static.log").write_text(f"$ {shlex.join(args)}\n" + raw_log,
+            # The teaching server can print the authentication payload or its digest.
+            safe_log = re.sub(r"[0-9a-fA-F]{40,}", "[скрыто]", redact(raw_log))
+            (artifacts / "server_static.log").write_text(f"$ {shlex.join(args)}\n" + safe_log,
                                                         encoding="utf-8")
 
 
-def main(args):
-    artifacts = args.artifacts.resolve()
+def run_suite(args, artifacts, info):
     artifacts.mkdir(parents=True, exist_ok=True)
     fixture_dir = artifacts / "fixtures"
     fixture_dir.mkdir(exist_ok=True)
     password = secrets.token_hex(12)
     account = f"{LOGIN}:{password}\n"
-    cases = []
+    cases = info["cases"]
     with tempfile.TemporaryDirectory(prefix="vclient-acceptance-") as directory:
         work = Path(directory)
         home = work / "home"
         (home / ".config").mkdir(parents=True)
-        official_account = args.official_credentials.read_text(encoding="utf-8").strip() + "\n" if (
-            args.official_credentials) else account
-        official_login, separator, official_password = official_account.strip().partition(":")
-        if not separator or not official_login or not official_password:
-            raise ValueError("Учебные данные должны иметь вид LOGIN:PASSWORD")
+        official_login, official_password = LOGIN, password
+        if args.server:
+            try:
+                official_lines = args.official_credentials.read_text(encoding="utf-8").splitlines()
+                if len(official_lines) != 1 or official_lines[0].startswith("\ufeff") or "\0" in official_lines[0]:
+                    raise ValueError
+                login, separator, supplied_password = official_lines[0].partition(":")
+                if not separator or not login or not supplied_password:
+                    raise ValueError
+                official_login, official_password = login, supplied_password
+            except (OSError, ValueError):
+                info["official_error"] = (
+                    "Нужен файл UTF-8 без BOM с одной учебной записью LOGIN:PASSWORD"
+                )
+        official_account = f"{official_login}:{official_password}\n"
+        wrong_password = secrets.token_hex(12)
+        passwords = {official_password, password, wrong_password}
+        secret_pattern = re.compile("|".join(map(re.escape, sorted(
+            passwords | {official_login}, key=len, reverse=True))))
+
+        def redact(value):
+            return secret_pattern.sub("[скрыто]", value)
+
         for path, content in (
             (home / ".config/vclient.conf", official_account),
             (work / "account.conf", account),
             (work / "official-account.conf", official_account),
-            (work / "wrong.conf", f"{official_login}:{secrets.token_hex(12)}\n"),
+            (work / "wrong.conf", f"{official_login}:{wrong_password}\n"),
             (work / "unknown.conf", f"other_academic:{official_password}\n"),
             (work / "bad.conf", f"{LOGIN}\n"),
         ):
@@ -202,40 +231,52 @@ def main(args):
             return command_args, 0, expected, ()
 
         def case(cid, title, kind, requirement, precondition, input_description, expected,
-                 runs, provider="Без сервера", events=None):
+                 runs, provider="Без сервера", events=None, blocked_reason=None):
             record = {"id": cid, "title": title, "kind": kind, "requirement": requirement,
                       "precondition": precondition, "input": input_description, "expected": expected,
-                      "provider": provider, "commands": [], "status": "PASS" if runs else "SKIP"}
+                      "provider": provider, "commands": [], "status": "SKIP"}
             cases.append(record)
-            if runs is None:
-                record["result"] = "Официальный сервер не задан"
+            if blocked_reason:
+                record["planned_commands"] = [shlex.join(["vclient", *arguments])
+                                              for arguments, *_ in runs]
+                record["result"] = blocked_reason
                 return record
             for arguments, exit_expected, output_expected, needles in runs:
                 result_file = work / "result.txt"
                 result_file.unlink(missing_ok=True)
                 command_line = shlex.join(["vclient", *arguments])
-                fact = {"command": command_line}
+                fact = {"command": command_line, "expected_exit": exit_expected,
+                        "expected_output": output_expected}
                 record["commands"].append(fact)
                 try:
                     proc = subprocess.run([args.client, *arguments], cwd=work, env=env,
                                           capture_output=True, text=True, timeout=7)
                     received = result_file.read_text(encoding="utf-8") if result_file.exists() else None
                     selected_stream = proc.stdout if exit_expected == 0 else proc.stderr
+                    leaked = any(len(secret) >= 4 and (secret in proc.stdout or secret in proc.stderr)
+                                 for secret in passwords)
                     valid = (proc.returncode == exit_expected and received == output_expected
                              and all(needle in selected_stream for needle in needles)
+                             and not leaked
                              and (not proc.stderr if exit_expected == 0 else not proc.stdout))
-                    fact.update(exit=proc.returncode, stdout=proc.stdout, stderr=proc.stderr,
+                    fact.update(exit=proc.returncode, stdout=redact(proc.stdout), stderr=redact(proc.stderr),
                                 output=received, passed=valid)
+                    if leaked:
+                        fact["error"] = "Клиент вывел значение пароля. Значение скрыто."
                     if received is not None:
                         (fixture_dir / f"{cid}-{len(record['commands'])}-result.txt").write_text(
                             received, encoding="utf-8")
-                except subprocess.TimeoutExpired:
-                    fact.update(exit=None, stdout="", stderr="Тайм-аут клиента (7 с)",
-                                output=None, passed=False)
-                if not fact["passed"]:
-                    record["status"] = "FAIL"
+                except subprocess.TimeoutExpired as timeout:
+                    fact.update(exit=None,
+                                stdout=redact((timeout.stdout or b"").decode(errors="replace")),
+                                stderr=redact((timeout.stderr or b"").decode(errors="replace")),
+                                output=None, passed=False, error="Тайм-аут клиента (7 с)")
+                except OSError as error_detail:
+                    fact.update(exit=None, stdout="", stderr="", output=None, passed=False,
+                                error=redact(str(error_detail)))
             if events is not None:
                 record["events"] = events
+            record["status"] = "PASS" if all(run["passed"] for run in record["commands"]) else "FAIL"
             statuses = sorted({str(item["exit"]) for item in record["commands"]})
             record["result"] = f"Выполнено запусков: {len(runs)}. Коды завершения: {', '.join(statuses)}."
             return record
@@ -276,13 +317,14 @@ def main(args):
         ):
             fixture(name, contents)
         if filer_log:
-            (artifacts / "filer_int32_t.log").write_text(filer_log, encoding="utf-8")
+            (artifacts / "filer_int32_t.log").write_text(redact(filer_log), encoding="utf-8")
+        info["filer"] = bool(filer_log)
         for name, matrix in (("single", single), ("mixed", mixed), ("bounds", bounds)):
             fixture(f"{name}-expected.txt", sum_reference(matrix).encode())
 
         case("A01", "Справка", "Позитивный", "4.2.6",
              "Собрать vclient; сервер не требуется.", "Без параметров и -h.",
-             "Код 0, описание ключей и значений по умолчанию, stderr пуст.",
+             "Код 0, справка содержит порт 33333 и путь ~/.config/vclient.conf; stderr пуст.",
              [(a, 0, None, ("Usage:", "-a ADDRESS", "-i INPUT", "-o OUTPUT",
                             "33333", "~/.config/vclient.conf")) for a in ([], ["-h"])])
         case("A02", "Ошибки командной строки", "Негативный", "4.2.6",
@@ -315,40 +357,52 @@ def main(args):
                  "zero-count.bin", "negative-count.bin", "large-count.bin", "zero-size.bin",
                  "negative-size.bin", "large-size.bin", "trailing.bin")])
 
-        official_error = None
         with ExitStack() as stack:
             try:
-                official = stack.enter_context(official_server(args.server, work, artifacts))
+                server_path = None if info["official_error"] else args.server
+                official = stack.enter_context(official_server(server_path, work, artifacts, redact))
             except (OSError, RuntimeError) as error_detail:
-                official_error = str(error_detail)
+                info["official_error"] = redact(str(error_detail))
                 official = None
+            info["official_tool"] = official
 
             def official_case(*fields, runs):
-                return case(*fields, runs if official else None, "Официальный server_static")
+                cid, title, kind, requirement, precondition, input_description, expected = fields
+                precondition += " Нужна действующая учебная запись для этого экземпляра server_static."
+                reason = None if official else (info["official_error"] or "Официальный сервер не задан")
+                return case(cid, title, kind, requirement, precondition, input_description, expected,
+                            runs, "Официальный server_static", blocked_reason=reason)
 
-            official_case("A06", "Один вектор и значения по умолчанию", "Позитивный",
+            default_options = official_case("A06", "Один вектор и значения по умолчанию", "Позитивный",
                           "4.2.1–4.2.6", "Запустить официальный сервер на 33333, подготовить временный HOME.",
                           "single.bin содержит [42]; ключи -p и -c не заданы.",
                           "Аутентификация успешна. Код 0 и файл «1 42» с переводом строки.",
                           runs=[result(["-a", HOST, "-i", "single.bin", "-o", "result.txt"],
                                        sum_reference(single))])
-            official_case("A07", "Разная длина и порядок параметров", "Позитивный",
+            mixed_vectors = official_case("A07", "Разная длина и порядок параметров", "Позитивный",
                           "4.2.1–4.2.6", "Запустить официальный сервер, подготовить mixed.bin.",
                           "Три вектора [4, -3, 8], [-5], [7, -7]; адрес localhost и изменённый порядок ключей.",
                           "Код 0, точный файл «3 9 -5 0» с переводом строки.",
                           runs=[result(["-o", "result.txt", "-i", "mixed.bin", "-c", "official-account.conf",
                                         "-p", str(PORT), "-a", "localhost"], sum_reference(mixed))])
-            official_case("A08", "Граничные int32_t", "Позитивный", "4.2.1–4.2.6",
+            boundary_values = official_case("A08", "Граничные int32_t", "Позитивный", "4.2.1–4.2.6",
                           "Запустить официальный сервер. Суммы в каждом векторе лежат в int32_t.",
                           "bounds.bin с INT32_MAX, INT32_MIN и двумя нулевыми результатами.",
                           "Код 0, «4 2147483647 -2147483648 0 0» и перевод строки.",
                           runs=[result(command("bounds.bin", credentials="official-account.conf"), sum_reference(bounds))])
-            official_case("A09", "Отказ в аутентификации", "Негативный", "4.2.3, 4.2.4, 4.2.6",
+            rejected_account = official_case("A09", "Отказ в аутентификации", "Негативный", "4.2.3, 4.2.4, 4.2.6",
                           "Запустить официальный сервер с временной учебной записью.",
                           "Неверный пароль существующего пользователя и неизвестный пользователь.",
                           "Код 1, сервер отвечает ERR, файл результатов отсутствует.",
                           runs=[error(command(credentials=name), "server reply ERR")
                                 for name in ("wrong.conf", "unknown.conf")])
+            if rejected_account["status"] == "PASS" and not any(
+                record["status"] == "PASS" for record in (default_options, mixed_vectors, boundary_values)
+            ):
+                rejected_account["status"] = "SKIP"
+                rejected_account["result"] += (
+                    " Отказы ERR получены, но существование учебной записи не подтверждено."
+                )
             official_case("A10", "Ошибка открытия выходного файла", "Негативный",
                           "4.2.1, 4.2.5, 4.2.6",
                           "Запустить официальный сервер; подготовить каталог directory.",
@@ -415,34 +469,74 @@ def main(args):
                    "Код 1, диагностика EOF, файл результата отсутствует.",
                    ("Communicator::receiveExact", "2/4 bytes received", "unexpected EOF"))
 
-    totals = {"passed": sum(c["status"] == "PASS" for c in cases),
-              "failed": sum(c["status"] == "FAIL" for c in cases),
-              "blocked": sum(c["status"] == "SKIP" for c in cases)}
+
+def write_log(log, info):
+    print("Начало сценариев:", info["started_at"], file=log)
+    print(info["os"], info["platform"], file=log)
+    if info["official_tool"]:
+        print("Официальный сервер:", info["official_tool"], file=log)
+    if info["official_error"]:
+        print("Ошибка подготовки официального сервера:", info["official_error"], file=log)
+    for record in info["cases"]:
+        print(f"\n{record['id']} — {record['title']}", file=log)
+        print(f"Тип: {record['kind']}. Среда: {record['provider']}", file=log)
+        print("Предусловие:", record["precondition"], file=log)
+        print("Входные данные:", record["input"], file=log)
+        print("Ожидаемый результат:", record["expected"], file=log)
+        for command in record.get("planned_commands", []):
+            print("$", command, "(не запускалась)", file=log)
+            print("  stdout, stderr, код завершения: отсутствуют", file=log)
+        for run in record["commands"]:
+            print("$", run["command"], file=log)
+            print("  Ожидаемые код и содержимое файла:", run["expected_exit"],
+                  repr(run["expected_output"]), file=log)
+            print("  Фактический результат: код завершения =", run.get("exit"),
+                  "; файл =", repr(run.get("output")), file=log)
+            print(f"  stdout: {run.get('stdout', '')!r}\n  stderr: {run.get('stderr', '')!r}", file=log)
+            if run.get("error"):
+                print("  Ошибка выполнения:", run["error"], file=log)
+            print("  Итог запуска:", "PASS" if run.get("passed") else "FAIL", file=log)
+        for event in record.get("events", []):
+            print(event, file=log)
+        print("Фактический результат сценария:", record.get("result", "Прерван"), file=log)
+        print("Итог сценария:", record["status"], file=log)
+    if info.get("error"):
+        print("\nОшибка тестового запуска:", info["error"], file=log)
+    totals = info["totals"]
+    print(f"\nВсего сценариев: {CASE_COUNT}. Пройдено: {totals['passed']}. "
+          f"Не пройдено: {totals['failed']}. Не выполнено: {totals['blocked']}. "
+          f"Запусков клиента: {info['launches']}.", file=log)
+    print("Завершение:", info["finished_at"], file=log)
+
+
+def main(args, artifacts):
     info = {"platform": platform.platform(), "os": platform.freedesktop_os_release()["PRETTY_NAME"],
-            "official_tool": official, "official_error": official_error,
-            "filer": bool(filer_log), "cases": cases, "totals": totals}
-    (artifacts / "Приемочное.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n",
-                                              encoding="utf-8")
-    with (artifacts / "Приемочное.txt").open("w", encoding="utf-8") as log:
-        print(info["os"], info["platform"], file=log)
-        for record in cases:
-            print(f"\n{record['id']}  {record['status']}  {record['title']}  ({record['provider']})",
-                  file=log)
-            print(record["expected"], file=log)
-            for run in record["commands"]:
-                print("$", run["command"], file=log)
-                print("Exit:", run["exit"], "stdout:", repr(run["stdout"]),
-                      "stderr:", repr(run["stderr"]), "result.txt:", repr(run["output"]), file=log)
-            for event in record.get("events", []):
-                print(event, file=log)
-            print(record["result"], file=log)
-        print(totals, file=log)
-    print(totals)
-    for record in cases:
-        print(record["id"], record["status"], record["title"])
-    if official_error:
-        print("Официальный сервер:", official_error)
-    return int(bool(totals["failed"] or totals["blocked"]))
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "official_tool": None, "official_error": None, "filer": False, "cases": []}
+    try:
+        run_suite(args, artifacts, info)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+            zipfile.BadZipFile, KeyboardInterrupt) as error:
+        # Exceptions can contain private paths or command output.
+        info["error"] = str(error) if type(error) in (ValueError, RuntimeError) else (
+            f"{type(error).__name__}: тестирование остановлено")
+    cases = info["cases"]
+    passed = sum(case["status"] == "PASS" for case in cases)
+    failed = sum(case["status"] == "FAIL" for case in cases)
+    info["totals"] = {"passed": passed, "failed": failed, "blocked": CASE_COUNT - passed - failed}
+    info["launches"] = sum(len(case["commands"]) for case in cases)
+    info["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    with args.log.open("a", encoding="utf-8") as log:
+        write_log(log, info)
+    if args.artifacts:
+        (artifacts / "Приемочное.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n",
+                                                  encoding="utf-8")
+    print(info["totals"])
+    return int(passed != CASE_COUNT or "error" in info)
+
+
+def interrupt(signum, _frame):
+    raise KeyboardInterrupt(signum)
 
 
 if __name__ == "__main__":
@@ -452,8 +546,13 @@ if __name__ == "__main__":
     parser.add_argument("--official-credentials", type=Path,
                         help="Отдельный файл LOGIN:PASSWORD для предоставленного учебного сервера")
     parser.add_argument("--filer", type=Path, help="Локальный учебный архив filer.zip")
-    parser.add_argument("--artifacts", type=Path, required=True, help="Отдельный каталог для результатов")
+    parser.add_argument("--artifacts", type=Path,
+                        help="Дополнительно сохранить JSON и тестовые файлы в указанном каталоге")
+    parser.add_argument("--log", type=Path, default=Path("test.log"), help="Путь к журналу")
     options = parser.parse_args()
     if options.server and not options.official_credentials:
         parser.error("--server требует --official-credentials с предоставленной учебной записью")
-    raise SystemExit(main(options))
+    signal.signal(signal.SIGTERM, interrupt)
+    with tempfile.TemporaryDirectory(prefix="vclient-acceptance-artifacts-") as directory:
+        artifacts = options.artifacts.resolve() if options.artifacts else Path(directory)
+        raise SystemExit(main(options, artifacts))
